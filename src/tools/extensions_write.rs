@@ -378,6 +378,74 @@ pub fn remove_extension(
     Ok(preview)
 }
 
+/// Remove a customer-level (account-level) asset (extension) by asset ID and field type.
+///
+/// Addresses `customers/{cid}/customerAssets/{asset_id}~{field_type}` via
+/// `customerAssetOperation.remove`. This is a destructive operation and
+/// requires double confirmation.
+pub fn remove_customer_extension(
+    config: &Config,
+    customer_id: &str,
+    asset_id: &str,
+    field_type: &str,
+) -> Result<serde_json::Value> {
+    check_blocked_operation("remove_customer_extension", &config.safety)?;
+
+    let asset_id = asset_id.trim();
+    if asset_id.is_empty() || !asset_id.chars().all(|c| c.is_ascii_digit()) {
+        return Err(McpGoogleAdsError::Validation(format!(
+            "asset_id must be a numeric Google Ads asset ID, got '{}'",
+            asset_id
+        )));
+    }
+
+    let field_type = field_type.trim().to_uppercase();
+    let valid_chars = field_type
+        .chars()
+        .all(|c| c.is_ascii_uppercase() || c == '_');
+    if field_type.is_empty() || !valid_chars {
+        return Err(McpGoogleAdsError::Validation(format!(
+            "Invalid field_type '{}'. Expected a SCREAMING_SNAKE_CASE asset field type \
+             (e.g. SITELINK, CALLOUT, STRUCTURED_SNIPPET, AD_IMAGE)",
+            field_type
+        )));
+    }
+
+    let cid = crate::client::GoogleAdsClient::normalize_customer_id(customer_id);
+    let resource_name = format!(
+        "customers/{}/customerAssets/{}~{}",
+        cid, asset_id, field_type
+    );
+
+    let operations = vec![json!({
+        "customerAssetOperation": {
+            "remove": resource_name
+        }
+    })];
+
+    let changes = json!({
+        "level": "CUSTOMER",
+        "asset_id": asset_id,
+        "field_type": field_type,
+        "resource_name": resource_name,
+        "warning": "This action is destructive and cannot be undone"
+    });
+
+    let plan = ChangePlan::new(
+        "remove_customer_extension".to_string(),
+        "customer_asset".to_string(),
+        format!("{}~{}", asset_id, field_type),
+        cid,
+        changes,
+        true,
+        operations,
+    );
+
+    let preview = plan.to_preview();
+    store_plan(plan);
+    Ok(preview)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -657,5 +725,41 @@ mod tests {
         assert!(result.is_err());
         let err = result.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(err.contains("blocked"));
+    }
+
+    #[test]
+    fn test_remove_customer_extension_success() {
+        let config = Config::default();
+        let res = remove_customer_extension(&config, "123-456-7890", "423613700764", "sitelink");
+        let preview = res.expect("ok");
+
+        assert_eq!(preview["operation"], "remove_customer_extension");
+        assert_eq!(preview["entity_type"], "customer_asset");
+        assert_eq!(preview["requires_double_confirm"], true);
+        assert_eq!(preview["changes"]["level"], "CUSTOMER");
+        assert_eq!(preview["changes"]["asset_id"], "423613700764");
+        assert_eq!(preview["changes"]["field_type"], "SITELINK");
+
+        let plan_id = preview["plan_id"].as_str().expect("plan_id present");
+        let plan = crate::safety::preview::get_plan(plan_id).expect("plan stored");
+        assert_eq!(plan.mutate_operations.len(), 1);
+        assert_eq!(
+            plan.mutate_operations[0]["customerAssetOperation"]["remove"],
+            "customers/1234567890/customerAssets/423613700764~SITELINK"
+        );
+    }
+
+    #[test]
+    fn test_remove_customer_extension_validation_and_blocked() {
+        let config = Config::default();
+        assert!(remove_customer_extension(&config, "1234567890", "", "SITELINK").is_err());
+        assert!(remove_customer_extension(&config, "1234567890", "abc", "SITELINK").is_err());
+        assert!(remove_customer_extension(&config, "1234567890", "999", "   ").is_err());
+
+        let mut blocked = Config::default();
+        blocked.safety.blocked_operations = vec!["remove_customer_extension".to_string()];
+        let err = remove_customer_extension(&blocked, "1234567890", "999", "SITELINK")
+            .expect_err("blocked operation must fail");
+        assert!(err.to_string().contains("blocked"));
     }
 }

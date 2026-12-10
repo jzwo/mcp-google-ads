@@ -214,6 +214,177 @@ pub fn link_asset_to_asset_group(
     Ok(preview)
 }
 
+/// Campaign asset field types accepted by `link_asset_to_campaign`.
+pub const VALID_CAMPAIGN_ASSET_FIELD_TYPES: &[&str] = &[
+    "SITELINK",
+    "CALL",
+    "MOBILE_APP",
+    "CALLOUT",
+    "STRUCTURED_SNIPPET",
+    "PRICE",
+    "PROMOTION",
+    "AD_IMAGE",
+    "LEAD_FORM",
+    "BUSINESS_NAME",
+    "BUSINESS_LOGO",
+    "HOTEL_CALLOUT",
+    "CALL_TO_ACTION_SELECTION",
+];
+
+/// Link an existing asset to a campaign (e.g. `AD_IMAGE`, `BUSINESS_LOGO`,
+/// `SITELINK`, `CALLOUT`, `STRUCTURED_SNIPPET`).
+///
+/// Use this for Search or Display campaigns when reusing an existing account
+/// asset ID or attaching an image uploaded via `upload_image_asset`.
+///
+/// Returns a ChangePlan preview that must be confirmed via `confirm_and_apply`.
+pub fn link_asset_to_campaign(
+    config: &Config,
+    customer_id: &str,
+    campaign_id: &str,
+    asset_id: &str,
+    field_type: &str,
+) -> Result<serde_json::Value> {
+    check_blocked_operation("link_asset_to_campaign", &config.safety)?;
+
+    let campaign_id = campaign_id.trim();
+    if campaign_id.is_empty() {
+        return Err(McpGoogleAdsError::Validation(
+            "Campaign ID cannot be empty".to_string(),
+        ));
+    }
+
+    let asset_id = asset_id.trim();
+    if asset_id.is_empty() {
+        return Err(McpGoogleAdsError::Validation(
+            "Asset ID cannot be empty".to_string(),
+        ));
+    }
+
+    let field_type = field_type.trim().to_uppercase();
+    if !VALID_CAMPAIGN_ASSET_FIELD_TYPES.contains(&field_type.as_str()) {
+        return Err(McpGoogleAdsError::Validation(format!(
+            "Invalid campaign asset field type '{}'. Must be one of: {}",
+            field_type,
+            VALID_CAMPAIGN_ASSET_FIELD_TYPES.join(", ")
+        )));
+    }
+
+    let cid = crate::client::GoogleAdsClient::normalize_customer_id(customer_id);
+
+    let operation = json!({
+        "campaignAssetOperation": {
+            "create": {
+                "campaign": format!("customers/{}/campaigns/{}", cid, campaign_id),
+                "asset": format!("customers/{}/assets/{}", cid, asset_id),
+                "fieldType": field_type
+            }
+        }
+    });
+
+    let changes = json!({
+        "campaign_id": campaign_id,
+        "asset_id": asset_id,
+        "field_type": field_type
+    });
+
+    let plan = ChangePlan::new(
+        "link_asset_to_campaign".to_string(),
+        "campaign_asset".to_string(),
+        format!("{}~{}", campaign_id, asset_id),
+        cid,
+        changes,
+        false,
+        vec![operation],
+    );
+
+    let preview = plan.to_preview();
+    store_plan(plan);
+    Ok(preview)
+}
+
+/// Ad group asset field types accepted by `link_asset_to_ad_group`.
+pub const VALID_AD_GROUP_ASSET_FIELD_TYPES: &[&str] = &[
+    "SITELINK",
+    "CALL",
+    "MOBILE_APP",
+    "CALLOUT",
+    "STRUCTURED_SNIPPET",
+    "PRICE",
+    "PROMOTION",
+    "AD_IMAGE",
+    "HOTEL_CALLOUT",
+];
+
+/// Link an existing asset to a Search ad group (e.g. `AD_IMAGE` for ad-group
+/// level image extensions, `SITELINK`, `CALLOUT`, `STRUCTURED_SNIPPET`).
+///
+/// Returns a ChangePlan preview that must be confirmed via `confirm_and_apply`.
+pub fn link_asset_to_ad_group(
+    config: &Config,
+    customer_id: &str,
+    ad_group_id: &str,
+    asset_id: &str,
+    field_type: &str,
+) -> Result<serde_json::Value> {
+    check_blocked_operation("link_asset_to_ad_group", &config.safety)?;
+
+    let ad_group_id = ad_group_id.trim();
+    if ad_group_id.is_empty() {
+        return Err(McpGoogleAdsError::Validation(
+            "Ad group ID cannot be empty".to_string(),
+        ));
+    }
+
+    let asset_id = asset_id.trim();
+    if asset_id.is_empty() {
+        return Err(McpGoogleAdsError::Validation(
+            "Asset ID cannot be empty".to_string(),
+        ));
+    }
+
+    let field_type = field_type.trim().to_uppercase();
+    if !VALID_AD_GROUP_ASSET_FIELD_TYPES.contains(&field_type.as_str()) {
+        return Err(McpGoogleAdsError::Validation(format!(
+            "Invalid ad group asset field type '{}'. Must be one of: {}",
+            field_type,
+            VALID_AD_GROUP_ASSET_FIELD_TYPES.join(", ")
+        )));
+    }
+
+    let cid = crate::client::GoogleAdsClient::normalize_customer_id(customer_id);
+
+    let operation = json!({
+        "adGroupAssetOperation": {
+            "create": {
+                "adGroup": format!("customers/{}/adGroups/{}", cid, ad_group_id),
+                "asset": format!("customers/{}/assets/{}", cid, asset_id),
+                "fieldType": field_type
+            }
+        }
+    });
+
+    let changes = json!({
+        "ad_group_id": ad_group_id,
+        "asset_id": asset_id,
+        "field_type": field_type
+    });
+
+    let plan = ChangePlan::new(
+        "link_asset_to_ad_group".to_string(),
+        "ad_group_asset".to_string(),
+        format!("{}~{}", ad_group_id, asset_id),
+        cid,
+        changes,
+        false,
+        vec![operation],
+    );
+
+    let preview = plan.to_preview();
+    store_plan(plan);
+    Ok(preview)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,5 +509,89 @@ mod tests {
         assert!(result.is_err());
         let err = result.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(err.contains("blocked"));
+    }
+
+    #[test]
+    fn test_link_asset_to_campaign_success() {
+        let config = Config::default();
+        let res = link_asset_to_campaign(&config, "123-456-7890", "111", "443105", "ad_image");
+        let preview = res.expect("ok");
+
+        assert_eq!(preview["operation"], "link_asset_to_campaign");
+        assert_eq!(preview["entity_type"], "campaign_asset");
+        assert_eq!(preview["changes"]["field_type"], "AD_IMAGE");
+
+        let plan_id = preview["plan_id"].as_str().expect("plan_id present");
+        let plan = crate::safety::preview::get_plan(plan_id).expect("plan stored");
+        assert_eq!(
+            plan.mutate_operations[0]["campaignAssetOperation"]["create"]["campaign"],
+            "customers/1234567890/campaigns/111"
+        );
+        assert_eq!(
+            plan.mutate_operations[0]["campaignAssetOperation"]["create"]["asset"],
+            "customers/1234567890/assets/443105"
+        );
+        assert_eq!(
+            plan.mutate_operations[0]["campaignAssetOperation"]["create"]["fieldType"],
+            "AD_IMAGE"
+        );
+    }
+
+    #[test]
+    fn test_link_asset_to_campaign_validation_and_blocked() {
+        let config = Config::default();
+        assert!(link_asset_to_campaign(&config, "1234567890", "", "456", "AD_IMAGE").is_err());
+        assert!(link_asset_to_campaign(&config, "1234567890", "123", "", "AD_IMAGE").is_err());
+        assert!(
+            link_asset_to_campaign(&config, "1234567890", "123", "456", "MARKETING_IMAGE").is_err()
+        );
+
+        let mut blocked = Config::default();
+        blocked.safety.blocked_operations = vec!["link_asset_to_campaign".to_string()];
+        let err = link_asset_to_campaign(&blocked, "1234567890", "123", "456", "AD_IMAGE")
+            .expect_err("blocked operation must fail");
+        assert!(err.to_string().contains("blocked"));
+    }
+
+    #[test]
+    fn test_link_asset_to_ad_group_success() {
+        let config = Config::default();
+        let res = link_asset_to_ad_group(&config, "123-456-7890", "222", "443105", "AD_IMAGE");
+        let preview = res.expect("ok");
+
+        assert_eq!(preview["operation"], "link_asset_to_ad_group");
+        assert_eq!(preview["entity_type"], "ad_group_asset");
+        assert_eq!(preview["changes"]["field_type"], "AD_IMAGE");
+
+        let plan_id = preview["plan_id"].as_str().expect("plan_id present");
+        let plan = crate::safety::preview::get_plan(plan_id).expect("plan stored");
+        assert_eq!(
+            plan.mutate_operations[0]["adGroupAssetOperation"]["create"]["adGroup"],
+            "customers/1234567890/adGroups/222"
+        );
+        assert_eq!(
+            plan.mutate_operations[0]["adGroupAssetOperation"]["create"]["asset"],
+            "customers/1234567890/assets/443105"
+        );
+        assert_eq!(
+            plan.mutate_operations[0]["adGroupAssetOperation"]["create"]["fieldType"],
+            "AD_IMAGE"
+        );
+    }
+
+    #[test]
+    fn test_link_asset_to_ad_group_validation_and_blocked() {
+        let config = Config::default();
+        assert!(link_asset_to_ad_group(&config, "1234567890", "", "456", "AD_IMAGE").is_err());
+        assert!(link_asset_to_ad_group(&config, "1234567890", "123", "", "AD_IMAGE").is_err());
+        assert!(
+            link_asset_to_ad_group(&config, "1234567890", "123", "456", "BUSINESS_LOGO").is_err()
+        );
+
+        let mut blocked = Config::default();
+        blocked.safety.blocked_operations = vec!["link_asset_to_ad_group".to_string()];
+        let err = link_asset_to_ad_group(&blocked, "1234567890", "123", "456", "AD_IMAGE")
+            .expect_err("blocked operation must fail");
+        assert!(err.to_string().contains("blocked"));
     }
 }
