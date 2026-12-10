@@ -216,7 +216,13 @@ pub struct UpdateCampaignParams<'a> {
     pub config: &'a Config,
     pub customer_id: &'a str,
     pub campaign_id: &'a str,
+    /// Optional new name for the campaign. Must not be empty or whitespace-only.
+    pub name: Option<&'a str>,
     pub bidding_strategy: Option<&'a str>,
+    /// Optional portfolio bidding strategy ID (bare numeric ID or
+    /// `customers/{cid}/biddingStrategies/{id}`). Mutually exclusive with
+    /// `bidding_strategy`, `target_cpa`, and `target_roas`.
+    pub portfolio_bidding_strategy_id: Option<&'a str>,
     pub target_cpa: Option<f64>,
     pub target_roas: Option<f64>,
     pub daily_budget: Option<f64>,
@@ -228,14 +234,44 @@ pub struct UpdateCampaignParams<'a> {
     pub budget_resource_name: Option<&'a str>,
     pub geo_target_ids: Vec<String>,
     pub language_ids: Vec<String>,
+    /// Optional toggle for AI Max for Search campaigns
+    /// (`campaign.ai_max_setting.enable_ai_max`).
+    pub enable_ai_max: Option<bool>,
+    /// Optional campaign-level asset automation settings
+    /// (`campaign.asset_automation_settings`), e.g. opting out of
+    /// `TEXT_ASSET_AUTOMATION` or `FINAL_URL_EXPANSION_TEXT_ASSET_AUTOMATION`.
+    pub asset_automation_settings: Vec<AssetAutomationSettingInput>,
 }
 
 /// Update an existing campaign's settings.
 ///
-/// Only changed fields are included in the update operation.
+/// Only changed fields are included in the update operation. All campaign-level
+/// field updates (name, bidding, AI Max, asset automation settings) are merged
+/// into a single `campaignOperation.update` with an exact `updateMask`.
 /// Returns a ChangePlan preview that must be confirmed via `confirm_and_apply`.
 pub fn update_campaign(params: &UpdateCampaignParams) -> Result<serde_json::Value> {
+    check_blocked_operation("update_campaign", &params.config.safety)?;
+
+    if params.bidding_strategy.is_some() && params.portfolio_bidding_strategy_id.is_some() {
+        return Err(crate::error::McpGoogleAdsError::Validation(
+            "Cannot set both bidding_strategy and portfolio_bidding_strategy_id in the same \
+             update — a campaign uses either a standard strategy or a portfolio bidding strategy"
+                .to_string(),
+        ));
+    }
+
+    if params.portfolio_bidding_strategy_id.is_some()
+        && (params.target_cpa.is_some() || params.target_roas.is_some())
+    {
+        return Err(crate::error::McpGoogleAdsError::Validation(
+            "target_cpa and target_roas cannot be set alongside portfolio_bidding_strategy_id \
+             — configure targets on the portfolio bidding strategy itself"
+                .to_string(),
+        ));
+    }
+
     let cid = crate::client::GoogleAdsClient::normalize_customer_id(params.customer_id);
+    let campaign_resource = format!("customers/{}/campaigns/{}", cid, params.campaign_id);
     let mut operations: Vec<serde_json::Value> = Vec::new();
     let mut changes = serde_json::Map::new();
 
@@ -269,16 +305,26 @@ pub fn update_campaign(params: &UpdateCampaignParams) -> Result<serde_json::Valu
         }));
     }
 
-    // Bidding strategy update
+    // Campaign resource updates (name, bidding, AI Max, asset automation)
+    let mut campaign_update = json!({
+        "resourceName": campaign_resource
+    });
+    let mut update_mask_fields: Vec<String> = Vec::new();
+
+    if let Some(name) = params.name {
+        if name.trim().is_empty() {
+            return Err(crate::error::McpGoogleAdsError::Validation(
+                "Campaign name must not be empty".to_string(),
+            ));
+        }
+        campaign_update["name"] = json!(name);
+        update_mask_fields.push("name".to_string());
+        changes.insert("name".to_string(), json!(name));
+    }
+
     if let Some(strategy) = params.bidding_strategy {
         changes.insert("bidding_strategy".to_string(), json!(strategy));
 
-        let campaign_resource = format!("customers/{}/campaigns/{}", cid, params.campaign_id);
-        let mut campaign_update = json!({
-            "resourceName": campaign_resource
-        });
-
-        let mut update_mask_fields = Vec::new();
         apply_bidding_strategy_update(
             &mut campaign_update,
             &mut update_mask_fields,
@@ -293,7 +339,48 @@ pub fn update_campaign(params: &UpdateCampaignParams) -> Result<serde_json::Valu
         if let Some(roas) = params.target_roas {
             changes.insert("target_roas".to_string(), json!(roas));
         }
+    }
 
+    if let Some(strategy_id) = params.portfolio_bidding_strategy_id {
+        let strategy_resource = normalize_portfolio_bidding_strategy_resource(&cid, strategy_id)?;
+        campaign_update["biddingStrategy"] = json!(strategy_resource);
+        update_mask_fields.push("biddingStrategy".to_string());
+        changes.insert(
+            "portfolio_bidding_strategy".to_string(),
+            json!(strategy_resource),
+        );
+    }
+
+    if let Some(enabled) = params.enable_ai_max {
+        campaign_update["aiMaxSetting"] = json!({
+            "enableAiMax": enabled
+        });
+        update_mask_fields.push("aiMaxSetting.enableAiMax".to_string());
+        changes.insert("enable_ai_max".to_string(), json!(enabled));
+    }
+
+    if !params.asset_automation_settings.is_empty() {
+        let mut settings_json = Vec::with_capacity(params.asset_automation_settings.len());
+        let mut summary = Vec::with_capacity(params.asset_automation_settings.len());
+        for entry in &params.asset_automation_settings {
+            let automation_type = normalize_asset_automation_type(&entry.asset_automation_type)?;
+            let automation_status =
+                normalize_asset_automation_status(&entry.asset_automation_status)?;
+            settings_json.push(json!({
+                "assetAutomationType": automation_type,
+                "assetAutomationStatus": automation_status
+            }));
+            summary.push(json!({
+                "asset_automation_type": automation_type,
+                "asset_automation_status": automation_status
+            }));
+        }
+        campaign_update["assetAutomationSettings"] = json!(settings_json);
+        update_mask_fields.push("assetAutomationSettings".to_string());
+        changes.insert("asset_automation_settings".to_string(), json!(summary));
+    }
+
+    if !update_mask_fields.is_empty() {
         operations.push(json!({
             "campaignOperation": {
                 "update": campaign_update,
@@ -304,7 +391,6 @@ pub fn update_campaign(params: &UpdateCampaignParams) -> Result<serde_json::Valu
 
     // Geo target additions
     if !params.geo_target_ids.is_empty() {
-        let campaign_resource = format!("customers/{}/campaigns/{}", cid, params.campaign_id);
         changes.insert(
             "geo_targets_added".to_string(),
             json!(params.geo_target_ids),
@@ -325,7 +411,6 @@ pub fn update_campaign(params: &UpdateCampaignParams) -> Result<serde_json::Valu
 
     // Language target additions
     if !params.language_ids.is_empty() {
-        let campaign_resource = format!("customers/{}/campaigns/{}", cid, params.campaign_id);
         changes.insert("languages_added".to_string(), json!(params.language_ids));
         for lang_id in &params.language_ids {
             operations.push(json!({
@@ -470,6 +555,100 @@ pub fn set_campaign_geo_target_type(
     let preview = plan.to_preview();
     store_plan(plan);
     Ok(preview)
+}
+
+/// One entry for a campaign's `asset_automation_settings` list.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AssetAutomationSettingInput {
+    /// Google Ads API `AssetAutomationType` enum value, e.g.
+    /// `TEXT_ASSET_AUTOMATION`, `FINAL_URL_EXPANSION_TEXT_ASSET_AUTOMATION`,
+    /// `GENERATE_IMAGE_EXTRACTION`, `GENERATE_ENHANCED_YOUTUBE_VIDEOS`, or
+    /// `AUTOMATED_VIDEO_CRAWL`.
+    pub asset_automation_type: String,
+    /// Google Ads API `AssetAutomationStatus` enum value: `OPTED_IN` or `OPTED_OUT`.
+    pub asset_automation_status: String,
+}
+
+/// Normalize a portfolio bidding strategy ID into its full resource name.
+///
+/// Accepts either a bare numeric ID (`"123456"`) or an explicit resource name
+/// (`"customers/{cid}/biddingStrategies/123456"`).
+fn normalize_portfolio_bidding_strategy_resource(cid: &str, strategy_id: &str) -> Result<String> {
+    let trimmed = strategy_id.trim();
+    if trimmed.is_empty() {
+        return Err(crate::error::McpGoogleAdsError::Validation(
+            "portfolio_bidding_strategy_id must not be empty".to_string(),
+        ));
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("customers/") {
+        let mut parts = rest.split('/');
+        let cust = parts.next().unwrap_or_default();
+        let kind = parts.next().unwrap_or_default();
+        let id = parts.next().unwrap_or_default();
+        if parts.next().is_none()
+            && !cust.is_empty()
+            && cust.chars().all(|c| c.is_ascii_digit())
+            && kind == "biddingStrategies"
+            && !id.is_empty()
+            && id.chars().all(|c| c.is_ascii_digit())
+        {
+            return Ok(trimmed.to_string());
+        }
+        return Err(crate::error::McpGoogleAdsError::Validation(format!(
+            "Invalid portfolio_bidding_strategy_id '{}'. Expected a numeric ID or \
+             'customers/{{cid}}/biddingStrategies/{{id}}'",
+            strategy_id
+        )));
+    }
+
+    if !trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return Err(crate::error::McpGoogleAdsError::Validation(format!(
+            "Invalid portfolio_bidding_strategy_id '{}'. Expected a numeric ID or \
+             'customers/{{cid}}/biddingStrategies/{{id}}'",
+            strategy_id
+        )));
+    }
+
+    Ok(format!("customers/{}/biddingStrategies/{}", cid, trimmed))
+}
+
+/// Validate and uppercase an `AssetAutomationType` enum string.
+///
+/// Google adds new automation types across API revisions, so the server checks
+/// syntactic validity (`SCREAMING_SNAKE_CASE` identifier) and lets the API
+/// validate campaign-type compatibility.
+fn normalize_asset_automation_type(raw: &str) -> Result<String> {
+    let normalized = raw.trim().to_uppercase();
+    let starts_ascii_upper = normalized
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase());
+    let valid_chars = normalized
+        .chars()
+        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    if !starts_ascii_upper || !valid_chars {
+        return Err(crate::error::McpGoogleAdsError::Validation(format!(
+            "Invalid asset_automation_type '{}'. Expected a SCREAMING_SNAKE_CASE \
+             AssetAutomationType enum value (e.g. TEXT_ASSET_AUTOMATION, \
+             FINAL_URL_EXPANSION_TEXT_ASSET_AUTOMATION)",
+            raw
+        )));
+    }
+    Ok(normalized)
+}
+
+/// Validate and uppercase an `AssetAutomationStatus` enum string.
+fn normalize_asset_automation_status(raw: &str) -> Result<String> {
+    let normalized = raw.trim().to_uppercase();
+    match normalized.as_str() {
+        "OPTED_IN" | "OPTED_OUT" => Ok(normalized),
+        _ => Err(crate::error::McpGoogleAdsError::Validation(format!(
+            "Invalid asset_automation_status '{}'. Must be OPTED_IN or OPTED_OUT",
+            raw
+        ))),
+    }
 }
 
 /// Input for a keyword to add during campaign drafting.
@@ -766,13 +945,17 @@ mod tests {
             config: &config,
             customer_id: "123-456-7890",
             campaign_id: "12345",
+            name: None,
             bidding_strategy: None,
+            portfolio_bidding_strategy_id: None,
             target_cpa: None,
             target_roas: None,
             daily_budget: None,
             budget_resource_name: None,
             geo_target_ids: vec![],
             language_ids: vec![],
+            enable_ai_max: None,
+            asset_automation_settings: vec![],
         });
 
         assert!(result.is_err());
@@ -788,13 +971,17 @@ mod tests {
             config: &config,
             customer_id: "123-456-7890",
             campaign_id: "12345",
+            name: None,
             bidding_strategy: None,
+            portfolio_bidding_strategy_id: None,
             target_cpa: None,
             target_roas: None,
             daily_budget: Some(25.0),
             budget_resource_name: Some("customers/1234567890/campaignBudgets/987654321"),
             geo_target_ids: vec![],
             language_ids: vec![],
+            enable_ai_max: None,
+            asset_automation_settings: vec![],
         });
 
         assert!(result.is_ok());
@@ -830,13 +1017,17 @@ mod tests {
             config: &config,
             customer_id: "123-456-7890",
             campaign_id: "12345",
+            name: None,
             bidding_strategy: None,
+            portfolio_bidding_strategy_id: None,
             target_cpa: None,
             target_roas: None,
             daily_budget: Some(25.0),
             budget_resource_name: None,
             geo_target_ids: vec![],
             language_ids: vec![],
+            enable_ai_max: None,
+            asset_automation_settings: vec![],
         });
 
         assert!(result.is_err());
@@ -853,13 +1044,17 @@ mod tests {
             config: &config,
             customer_id: "123-456-7890",
             campaign_id: "12345",
+            name: None,
             bidding_strategy: None,
+            portfolio_bidding_strategy_id: None,
             target_cpa: None,
             target_roas: None,
             daily_budget: Some(20.0), // exceeds cap of 10.0
             budget_resource_name: Some("customers/1234567890/campaignBudgets/987654321"),
             geo_target_ids: vec![],
             language_ids: vec![],
+            enable_ai_max: None,
+            asset_automation_settings: vec![],
         });
 
         assert!(result.is_err());
@@ -1269,5 +1464,270 @@ mod tests {
         })
         .expect_err("invalid final_url rejected");
         assert!(err.to_string().contains("http(s) URL"));
+    }
+
+    #[test]
+    fn test_update_campaign_enable_ai_max_false() {
+        let config = Config::default();
+        let preview = update_campaign(&UpdateCampaignParams {
+            config: &config,
+            customer_id: "123-456-7890",
+            campaign_id: "24250701240",
+            name: None,
+            bidding_strategy: None,
+            portfolio_bidding_strategy_id: None,
+            target_cpa: None,
+            target_roas: None,
+            daily_budget: None,
+            budget_resource_name: None,
+            geo_target_ids: vec![],
+            language_ids: vec![],
+            enable_ai_max: Some(false),
+            asset_automation_settings: vec![],
+        })
+        .expect("ok");
+
+        assert_eq!(preview["operation"], "update_campaign");
+        assert_eq!(preview["changes"]["enable_ai_max"], json!(false));
+
+        let op = campaign_update_op(&preview);
+        assert_eq!(
+            op["campaignOperation"]["update"]["resourceName"],
+            "customers/1234567890/campaigns/24250701240"
+        );
+        assert_eq!(
+            op["campaignOperation"]["update"]["aiMaxSetting"]["enableAiMax"],
+            json!(false)
+        );
+        assert_eq!(
+            op["campaignOperation"]["updateMask"],
+            "aiMaxSetting.enableAiMax"
+        );
+    }
+
+    #[test]
+    fn test_update_campaign_name_portfolio_bidding_and_asset_automation_merged() {
+        let config = Config::default();
+        let preview = update_campaign(&UpdateCampaignParams {
+            config: &config,
+            customer_id: "123-456-7890",
+            campaign_id: "555",
+            name: Some("G02-Flagship"),
+            bidding_strategy: None,
+            portfolio_bidding_strategy_id: Some("987654"),
+            target_cpa: None,
+            target_roas: None,
+            daily_budget: None,
+            budget_resource_name: None,
+            geo_target_ids: vec![],
+            language_ids: vec![],
+            enable_ai_max: Some(true),
+            asset_automation_settings: vec![
+                AssetAutomationSettingInput {
+                    asset_automation_type: "text_asset_automation".to_string(),
+                    asset_automation_status: "opted_out".to_string(),
+                },
+                AssetAutomationSettingInput {
+                    asset_automation_type: "FINAL_URL_EXPANSION_TEXT_ASSET_AUTOMATION".to_string(),
+                    asset_automation_status: "OPTED_OUT".to_string(),
+                },
+            ],
+        })
+        .expect("ok");
+
+        let plan_id = preview["plan_id"].as_str().expect("plan_id present");
+        let plan = crate::safety::preview::get_plan(plan_id).expect("plan stored");
+        let campaign_ops: Vec<&serde_json::Value> = plan
+            .mutate_operations
+            .iter()
+            .filter(|op| op.get("campaignOperation").is_some())
+            .collect();
+        assert_eq!(campaign_ops.len(), 1);
+
+        let update = &campaign_ops[0]["campaignOperation"]["update"];
+        assert_eq!(update["name"], "G02-Flagship");
+        assert_eq!(
+            update["biddingStrategy"],
+            "customers/1234567890/biddingStrategies/987654"
+        );
+        assert_eq!(update["aiMaxSetting"]["enableAiMax"], json!(true));
+        assert_eq!(
+            update["assetAutomationSettings"],
+            json!([
+                {
+                    "assetAutomationType": "TEXT_ASSET_AUTOMATION",
+                    "assetAutomationStatus": "OPTED_OUT"
+                },
+                {
+                    "assetAutomationType": "FINAL_URL_EXPANSION_TEXT_ASSET_AUTOMATION",
+                    "assetAutomationStatus": "OPTED_OUT"
+                }
+            ])
+        );
+        assert_eq!(
+            campaign_ops[0]["campaignOperation"]["updateMask"],
+            "name,biddingStrategy,aiMaxSetting.enableAiMax,assetAutomationSettings"
+        );
+    }
+
+    #[test]
+    fn test_update_campaign_portfolio_bidding_accepts_full_resource_name() {
+        let config = Config::default();
+        let preview = update_campaign(&UpdateCampaignParams {
+            config: &config,
+            customer_id: "1234567890",
+            campaign_id: "555",
+            name: None,
+            bidding_strategy: None,
+            portfolio_bidding_strategy_id: Some("customers/1234567890/biddingStrategies/777888"),
+            target_cpa: None,
+            target_roas: None,
+            daily_budget: None,
+            budget_resource_name: None,
+            geo_target_ids: vec![],
+            language_ids: vec![],
+            enable_ai_max: None,
+            asset_automation_settings: vec![],
+        })
+        .expect("ok");
+
+        let op = campaign_update_op(&preview);
+        assert_eq!(
+            op["campaignOperation"]["update"]["biddingStrategy"],
+            "customers/1234567890/biddingStrategies/777888"
+        );
+        assert_eq!(op["campaignOperation"]["updateMask"], "biddingStrategy");
+    }
+
+    #[test]
+    fn test_update_campaign_rejects_conflicting_bidding_and_invalid_inputs() {
+        let config = Config::default();
+
+        // Standard + portfolio bidding conflict
+        let err = update_campaign(&UpdateCampaignParams {
+            config: &config,
+            customer_id: "1234567890",
+            campaign_id: "555",
+            name: None,
+            bidding_strategy: Some("MAXIMIZE_CONVERSIONS"),
+            portfolio_bidding_strategy_id: Some("999"),
+            target_cpa: None,
+            target_roas: None,
+            daily_budget: None,
+            budget_resource_name: None,
+            geo_target_ids: vec![],
+            language_ids: vec![],
+            enable_ai_max: None,
+            asset_automation_settings: vec![],
+        })
+        .expect_err("mutually exclusive bidding strategies must fail");
+        assert!(err.to_string().contains("portfolio_bidding_strategy_id"));
+
+        // Portfolio + target_cpa conflict
+        let err = update_campaign(&UpdateCampaignParams {
+            config: &config,
+            customer_id: "1234567890",
+            campaign_id: "555",
+            name: None,
+            bidding_strategy: None,
+            portfolio_bidding_strategy_id: Some("999"),
+            target_cpa: Some(25.0),
+            target_roas: None,
+            daily_budget: None,
+            budget_resource_name: None,
+            geo_target_ids: vec![],
+            language_ids: vec![],
+            enable_ai_max: None,
+            asset_automation_settings: vec![],
+        })
+        .expect_err("target_cpa with portfolio strategy must fail");
+        assert!(err.to_string().contains("target_cpa"));
+
+        // Empty name
+        let err = update_campaign(&UpdateCampaignParams {
+            config: &config,
+            customer_id: "1234567890",
+            campaign_id: "555",
+            name: Some("   "),
+            bidding_strategy: None,
+            portfolio_bidding_strategy_id: None,
+            target_cpa: None,
+            target_roas: None,
+            daily_budget: None,
+            budget_resource_name: None,
+            geo_target_ids: vec![],
+            language_ids: vec![],
+            enable_ai_max: None,
+            asset_automation_settings: vec![],
+        })
+        .expect_err("blank name must fail");
+        assert!(err.to_string().contains("Campaign name must not be empty"));
+
+        // Invalid portfolio bidding ID
+        let err = update_campaign(&UpdateCampaignParams {
+            config: &config,
+            customer_id: "1234567890",
+            campaign_id: "555",
+            name: None,
+            bidding_strategy: None,
+            portfolio_bidding_strategy_id: Some("customers/1234567890/campaigns/555"),
+            target_cpa: None,
+            target_roas: None,
+            daily_budget: None,
+            budget_resource_name: None,
+            geo_target_ids: vec![],
+            language_ids: vec![],
+            enable_ai_max: None,
+            asset_automation_settings: vec![],
+        })
+        .expect_err("malformed portfolio resource must fail");
+        assert!(err.to_string().contains("Invalid portfolio_bidding_strategy_id"));
+
+        // Invalid asset automation status
+        let err = update_campaign(&UpdateCampaignParams {
+            config: &config,
+            customer_id: "1234567890",
+            campaign_id: "555",
+            name: None,
+            bidding_strategy: None,
+            portfolio_bidding_strategy_id: None,
+            target_cpa: None,
+            target_roas: None,
+            daily_budget: None,
+            budget_resource_name: None,
+            geo_target_ids: vec![],
+            language_ids: vec![],
+            enable_ai_max: None,
+            asset_automation_settings: vec![AssetAutomationSettingInput {
+                asset_automation_type: "TEXT_ASSET_AUTOMATION".to_string(),
+                asset_automation_status: "DISABLED".to_string(),
+            }],
+        })
+        .expect_err("invalid status must fail");
+        assert!(err.to_string().contains("OPTED_IN or OPTED_OUT"));
+    }
+
+    #[test]
+    fn test_update_campaign_blocked() {
+        let mut config = Config::default();
+        config.safety.blocked_operations = vec!["update_campaign".to_string()];
+        let err = update_campaign(&UpdateCampaignParams {
+            config: &config,
+            customer_id: "1234567890",
+            campaign_id: "555",
+            name: Some("Renamed"),
+            bidding_strategy: None,
+            portfolio_bidding_strategy_id: None,
+            target_cpa: None,
+            target_roas: None,
+            daily_budget: None,
+            budget_resource_name: None,
+            geo_target_ids: vec![],
+            language_ids: vec![],
+            enable_ai_max: None,
+            asset_automation_settings: vec![],
+        })
+        .expect_err("blocked operation must fail");
+        assert!(err.to_string().contains("blocked"));
     }
 }

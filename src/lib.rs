@@ -124,8 +124,15 @@ pub struct UpdateCampaignToolParams {
     pub customer_id: Option<String>,
     /// The campaign ID to update.
     pub campaign_id: String,
-    /// New bidding strategy (e.g. MAXIMIZE_CONVERSIONS, TARGET_CPA, MANUAL_CPC).
+    /// Optional new name for the campaign.
+    pub name: Option<String>,
+    /// New standard bidding strategy (e.g. MAXIMIZE_CONVERSIONS, TARGET_CPA, MANUAL_CPC).
+    /// Mutually exclusive with `portfolio_bidding_strategy_id`.
     pub bidding_strategy: Option<String>,
+    /// Attach the campaign to a portfolio bidding strategy by bare numeric ID or
+    /// full resource name (`customers/{cid}/biddingStrategies/{id}`).
+    /// Mutually exclusive with `bidding_strategy`, `target_cpa`, and `target_roas`.
+    pub portfolio_bidding_strategy_id: Option<String>,
     /// Target CPA in dollars.
     pub target_cpa: Option<f64>,
     /// Target ROAS.
@@ -136,6 +143,12 @@ pub struct UpdateCampaignToolParams {
     pub geo_target_ids: Option<Vec<String>>,
     /// Language IDs to add.
     pub language_ids: Option<Vec<String>>,
+    /// Toggle AI Max for Search campaigns (`campaign.ai_max_setting.enable_ai_max`).
+    pub enable_ai_max: Option<bool>,
+    /// Campaign-level asset automation settings (`campaign.asset_automation_settings`),
+    /// e.g. opting out of `TEXT_ASSET_AUTOMATION` or
+    /// `FINAL_URL_EXPANSION_TEXT_ASSET_AUTOMATION`.
+    pub asset_automation_settings: Option<Vec<tools::campaigns_write::AssetAutomationSettingInput>>,
 }
 
 /// Parameters for drafting a Responsive Search Ad.
@@ -663,6 +676,37 @@ pub struct LinkAssetToAssetGroupToolParams {
     pub field_type: String,
 }
 
+/// Parameters for linking an existing asset to a campaign.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkAssetToCampaignToolParams {
+    /// Customer ID (e.g. 123-456-7890). Defaults to configured customer_id.
+    pub customer_id: Option<String>,
+    /// The campaign ID to link the asset to.
+    pub campaign_id: String,
+    /// The existing asset ID to link (from upload_image_asset or account asset library).
+    pub asset_id: String,
+    /// Field type: AD_IMAGE, SITELINK, CALLOUT, STRUCTURED_SNIPPET, BUSINESS_LOGO,
+    /// BUSINESS_NAME, CALL, PRICE, PROMOTION, LEAD_FORM, MOBILE_APP, HOTEL_CALLOUT,
+    /// CALL_TO_ACTION_SELECTION.
+    pub field_type: String,
+}
+
+/// Parameters for linking an existing asset to an ad group (e.g. Search AD_IMAGE).
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkAssetToAdGroupToolParams {
+    /// Customer ID (e.g. 123-456-7890). Defaults to configured customer_id.
+    pub customer_id: Option<String>,
+    /// The ad group ID to link the asset to.
+    pub ad_group_id: String,
+    /// The existing asset ID to link (from upload_image_asset or account asset library).
+    pub asset_id: String,
+    /// Field type: AD_IMAGE, SITELINK, CALLOUT, STRUCTURED_SNIPPET, CALL, PRICE,
+    /// PROMOTION, MOBILE_APP, HOTEL_CALLOUT.
+    pub field_type: String,
+}
+
 /// Parameters for adding signals to a Performance Max asset group.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -740,6 +784,18 @@ pub struct RemoveExtensionToolParams {
     /// The asset ID of the extension.
     pub asset_id: String,
     /// Extension type: SITELINK, CALLOUT, or STRUCTURED_SNIPPET.
+    pub field_type: String,
+}
+
+/// Parameters for removing a customer-level (account-level) asset (extension).
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveCustomerExtensionToolParams {
+    /// Customer ID (e.g. 123-456-7890). Defaults to configured customer_id.
+    pub customer_id: Option<String>,
+    /// The numeric asset ID of the account-level extension (from customer_asset).
+    pub asset_id: String,
+    /// Extension type: SITELINK, CALLOUT, STRUCTURED_SNIPPET, AD_IMAGE, etc.
     pub field_type: String,
 }
 
@@ -1101,7 +1157,7 @@ impl GoogleAdsMcp {
     }
 
     #[tool(
-        description = "Draft campaign updates (budget, bidding, targeting). Returns a preview — call confirm_and_apply to execute."
+        description = "Draft campaign updates (name, budget, standard or portfolio bidding, targeting, AI Max toggle, asset automation settings). Returns a preview — call confirm_and_apply to execute."
     )]
     async fn update_campaign(
         &self,
@@ -1140,13 +1196,17 @@ impl GoogleAdsMcp {
                 config: &config,
                 customer_id: &cid,
                 campaign_id: &params.campaign_id,
+                name: params.name.as_deref(),
                 bidding_strategy: params.bidding_strategy.as_deref(),
+                portfolio_bidding_strategy_id: params.portfolio_bidding_strategy_id.as_deref(),
                 target_cpa: params.target_cpa,
                 target_roas: params.target_roas,
                 daily_budget: params.daily_budget,
                 budget_resource_name: budget_resource_name.as_deref(),
                 geo_target_ids: params.geo_target_ids.unwrap_or_default(),
                 language_ids: params.language_ids.unwrap_or_default(),
+                enable_ai_max: params.enable_ai_max,
+                asset_automation_settings: params.asset_automation_settings.unwrap_or_default(),
             },
         ) {
             Ok(preview) => preview.to_string(),
@@ -1651,6 +1711,30 @@ impl GoogleAdsMcp {
     }
 
     #[tool(
+        description = "Draft REMOVING a customer-level (account-level) extension link (IRREVERSIBLE, requires confirmed_twice). Specify asset_id and field_type (e.g. SITELINK, CALLOUT, STRUCTURED_SNIPPET, AD_IMAGE)."
+    )]
+    async fn remove_customer_extension(
+        &self,
+        Parameters(params): Parameters<RemoveCustomerExtensionToolParams>,
+    ) -> String {
+        if let Some(err) = self.check_write_allowed() {
+            return err;
+        }
+        let cid = self.resolve_customer_id(params.customer_id.as_deref());
+        let config = self.config.clone();
+
+        match tools::extensions_write::remove_customer_extension(
+            &config,
+            &cid,
+            &params.asset_id,
+            &params.field_type,
+        ) {
+            Ok(preview) => preview.to_string(),
+            Err(e) => e.to_json().to_string(),
+        }
+    }
+
+    #[tool(
         description = "Draft REMOVING keywords from an ad group by criterion IDs (IRREVERSIBLE)."
     )]
     async fn remove_keywords(
@@ -1976,6 +2060,56 @@ impl GoogleAdsMcp {
         ) {
             Ok(preview) => preview.to_string(),
             Err(e) => serde_json::json!({"error": e.to_string()}).to_string(),
+        }
+    }
+
+    #[tool(
+        description = "Link an existing asset to a campaign (e.g. AD_IMAGE, BUSINESS_LOGO, SITELINK, CALLOUT, STRUCTURED_SNIPPET) via campaignAssetOperation. Returns a preview — call confirm_and_apply to execute."
+    )]
+    async fn link_asset_to_campaign(
+        &self,
+        Parameters(params): Parameters<LinkAssetToCampaignToolParams>,
+    ) -> String {
+        if let Some(err) = self.check_write_allowed() {
+            return err;
+        }
+        let cid = self.resolve_customer_id(params.customer_id.as_deref());
+        let config = self.config.clone();
+
+        match tools::assets::link_asset_to_campaign(
+            &config,
+            &cid,
+            &params.campaign_id,
+            &params.asset_id,
+            &params.field_type,
+        ) {
+            Ok(preview) => preview.to_string(),
+            Err(e) => e.to_json().to_string(),
+        }
+    }
+
+    #[tool(
+        description = "Link an existing asset to a Search ad group (e.g. AD_IMAGE for ad-group level image extensions, SITELINK, CALLOUT, STRUCTURED_SNIPPET) via adGroupAssetOperation. Returns a preview — call confirm_and_apply to execute."
+    )]
+    async fn link_asset_to_ad_group(
+        &self,
+        Parameters(params): Parameters<LinkAssetToAdGroupToolParams>,
+    ) -> String {
+        if let Some(err) = self.check_write_allowed() {
+            return err;
+        }
+        let cid = self.resolve_customer_id(params.customer_id.as_deref());
+        let config = self.config.clone();
+
+        match tools::assets::link_asset_to_ad_group(
+            &config,
+            &cid,
+            &params.ad_group_id,
+            &params.asset_id,
+            &params.field_type,
+        ) {
+            Ok(preview) => preview.to_string(),
+            Err(e) => e.to_json().to_string(),
         }
     }
 

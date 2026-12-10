@@ -39,13 +39,17 @@ async fn budget_update_targets_resolved_budget_resource_not_campaign_id() {
         config: &config,
         customer_id: "1234567890",
         campaign_id: "12345",
+        name: None,
         bidding_strategy: None,
+        portfolio_bidding_strategy_id: None,
         target_cpa: None,
         target_roas: None,
         daily_budget: Some(50.0),
         budget_resource_name: Some(&resolved),
         geo_target_ids: vec![],
         language_ids: vec![],
+        enable_ai_max: None,
+        asset_automation_settings: vec![],
     })
     .expect("update_campaign builds a plan");
 
