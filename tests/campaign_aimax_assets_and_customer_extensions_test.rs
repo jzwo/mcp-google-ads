@@ -14,8 +14,8 @@ use mcp_google_ads::tools::campaigns_write::{
 use mcp_google_ads::tools::confirm::{confirm_and_apply, ConfirmApplyInput};
 use mcp_google_ads::tools::extensions_write::remove_customer_extension;
 use mcp_google_ads::{
-    LinkAssetToAdGroupToolParams, LinkAssetToCampaignToolParams,
-    RemoveCustomerExtensionToolParams, UpdateCampaignToolParams,
+    LinkAssetToAdGroupToolParams, LinkAssetToCampaignToolParams, RemoveCustomerExtensionToolParams,
+    UpdateCampaignToolParams,
 };
 use serde_json::json;
 use wiremock::matchers::{method, path};

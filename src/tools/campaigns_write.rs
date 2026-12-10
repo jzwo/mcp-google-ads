@@ -1681,7 +1681,9 @@ mod tests {
             asset_automation_settings: vec![],
         })
         .expect_err("malformed portfolio resource must fail");
-        assert!(err.to_string().contains("Invalid portfolio_bidding_strategy_id"));
+        assert!(err
+            .to_string()
+            .contains("Invalid portfolio_bidding_strategy_id"));
 
         // Invalid asset automation status
         let err = update_campaign(&UpdateCampaignParams {
