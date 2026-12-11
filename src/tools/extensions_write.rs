@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -8,6 +10,21 @@ use crate::safety::guards::{
     check_blocked_operation, validate_sitelink_description, validate_sitelink_text,
 };
 use crate::safety::preview::{store_plan, ChangePlan};
+
+/// Maximum number of extension removal operations in a single batch plan.
+pub const MAX_BATCH_EXTENSION_REMOVALS: usize = 200;
+
+/// Single ad-group-level asset removal target for `remove_ad_group_extensions`.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AdGroupExtensionRemoveInput {
+    /// Numeric ad group ID.
+    pub ad_group_id: String,
+    /// Numeric asset ID.
+    pub asset_id: String,
+    /// Asset field type (e.g. `SITELINK`, `CALLOUT`, `STRUCTURED_SNIPPET`, `AD_IMAGE`).
+    pub field_type: String,
+}
 
 /// Input for a sitelink extension.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -446,6 +463,190 @@ pub fn remove_customer_extension(
     Ok(preview)
 }
 
+fn validate_extension_field_type(raw: &str) -> Result<String> {
+    let field_type = raw.trim().to_uppercase();
+    let valid_chars = field_type
+        .chars()
+        .all(|c| c.is_ascii_uppercase() || c == '_');
+    if field_type.is_empty() || !valid_chars {
+        return Err(McpGoogleAdsError::Validation(format!(
+            "Invalid field_type '{}'. Expected a SCREAMING_SNAKE_CASE asset field type \
+             (e.g. SITELINK, CALLOUT, STRUCTURED_SNIPPET, AD_IMAGE)",
+            field_type
+        )));
+    }
+    Ok(field_type)
+}
+
+/// Remove an ad-group-level asset (extension) by ad group ID, asset ID, and field type.
+///
+/// Addresses `customers/{cid}/adGroupAssets/{ad_group_id}~{asset_id}~{field_type}`
+/// via `adGroupAssetOperation.remove`. This is a destructive operation and
+/// requires double confirmation.
+pub fn remove_ad_group_extension(
+    config: &Config,
+    customer_id: &str,
+    ad_group_id: &str,
+    asset_id: &str,
+    field_type: &str,
+) -> Result<serde_json::Value> {
+    check_blocked_operation("remove_ad_group_extension", &config.safety)?;
+
+    let ad_group_id = ad_group_id.trim();
+    if ad_group_id.is_empty() || !ad_group_id.chars().all(|c| c.is_ascii_digit()) {
+        return Err(McpGoogleAdsError::Validation(format!(
+            "ad_group_id must be a numeric Google Ads ad group ID, got '{}'",
+            ad_group_id
+        )));
+    }
+
+    let asset_id = asset_id.trim();
+    if asset_id.is_empty() || !asset_id.chars().all(|c| c.is_ascii_digit()) {
+        return Err(McpGoogleAdsError::Validation(format!(
+            "asset_id must be a numeric Google Ads asset ID, got '{}'",
+            asset_id
+        )));
+    }
+
+    let field_type = validate_extension_field_type(field_type)?;
+    let cid = crate::client::GoogleAdsClient::normalize_customer_id(customer_id);
+    let resource_name = format!(
+        "customers/{}/adGroupAssets/{}~{}~{}",
+        cid, ad_group_id, asset_id, field_type
+    );
+
+    let operations = vec![json!({
+        "adGroupAssetOperation": {
+            "remove": resource_name
+        }
+    })];
+
+    let changes = json!({
+        "level": "AD_GROUP",
+        "ad_group_id": ad_group_id,
+        "asset_id": asset_id,
+        "field_type": field_type,
+        "resource_name": resource_name,
+        "warning": "This action is destructive and cannot be undone"
+    });
+
+    let plan = ChangePlan::new(
+        "remove_ad_group_extension".to_string(),
+        "ad_group_asset".to_string(),
+        format!("{}~{}~{}", ad_group_id, asset_id, field_type),
+        cid,
+        changes,
+        true,
+        operations,
+    );
+
+    let preview = plan.to_preview();
+    store_plan(plan);
+    Ok(preview)
+}
+
+/// Batch-remove 1 to 200 ad-group-level assets (extensions) in one atomic
+/// `adGroupAssetOperation.remove` ChangePlan.
+///
+/// This is a destructive operation and requires double confirmation.
+pub fn remove_ad_group_extensions(
+    config: &Config,
+    customer_id: &str,
+    links: &[AdGroupExtensionRemoveInput],
+) -> Result<serde_json::Value> {
+    check_blocked_operation("remove_ad_group_extensions", &config.safety)?;
+
+    if links.is_empty() {
+        return Err(McpGoogleAdsError::Validation(
+            "links cannot be empty".to_string(),
+        ));
+    }
+
+    if links.len() > MAX_BATCH_EXTENSION_REMOVALS {
+        return Err(McpGoogleAdsError::Validation(format!(
+            "Too many ad group extension removals in a single batch ({}): maximum is {}. Split into smaller batches.",
+            links.len(),
+            MAX_BATCH_EXTENSION_REMOVALS
+        )));
+    }
+
+    let cid = crate::client::GoogleAdsClient::normalize_customer_id(customer_id);
+    let mut operations = Vec::with_capacity(links.len());
+    let mut summaries = Vec::with_capacity(links.len());
+    let mut seen: HashSet<(String, String, String)> = HashSet::with_capacity(links.len());
+
+    for (idx, link) in links.iter().enumerate() {
+        let ad_group_id = link.ad_group_id.trim();
+        if ad_group_id.is_empty() || !ad_group_id.chars().all(|c| c.is_ascii_digit()) {
+            return Err(McpGoogleAdsError::Validation(format!(
+                "Link at index {} must have a numeric ad_group_id, got '{}'",
+                idx, ad_group_id
+            )));
+        }
+
+        let asset_id = link.asset_id.trim();
+        if asset_id.is_empty() || !asset_id.chars().all(|c| c.is_ascii_digit()) {
+            return Err(McpGoogleAdsError::Validation(format!(
+                "Link at index {} must have a numeric asset_id, got '{}'",
+                idx, asset_id
+            )));
+        }
+
+        let field_type = validate_extension_field_type(&link.field_type).map_err(|e| {
+            McpGoogleAdsError::Validation(format!("Link at index {}: {}", idx, e))
+        })?;
+
+        let key = (
+            ad_group_id.to_string(),
+            asset_id.to_string(),
+            field_type.clone(),
+        );
+        if !seen.insert(key) {
+            return Err(McpGoogleAdsError::Validation(format!(
+                "Duplicate ad group extension removal at index {}: ad_group_id='{}', asset_id='{}', field_type='{}'",
+                idx, ad_group_id, asset_id, field_type
+            )));
+        }
+
+        let resource_name = format!(
+            "customers/{}/adGroupAssets/{}~{}~{}",
+            cid, ad_group_id, asset_id, field_type
+        );
+        operations.push(json!({
+            "adGroupAssetOperation": {
+                "remove": resource_name
+            }
+        }));
+        summaries.push(json!({
+            "ad_group_id": ad_group_id,
+            "asset_id": asset_id,
+            "field_type": field_type,
+            "resource_name": resource_name
+        }));
+    }
+
+    let changes = json!({
+        "level": "AD_GROUP",
+        "count": operations.len(),
+        "removals": summaries,
+        "warning": "This action is destructive and cannot be undone"
+    });
+
+    let plan = ChangePlan::new(
+        "remove_ad_group_extensions".to_string(),
+        "ad_group_asset".to_string(),
+        format!("batch_{}", operations.len()),
+        cid,
+        changes,
+        true,
+        operations,
+    );
+
+    let preview = plan.to_preview();
+    store_plan(plan);
+    Ok(preview)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -761,5 +962,99 @@ mod tests {
         let err = remove_customer_extension(&blocked, "1234567890", "999", "SITELINK")
             .expect_err("blocked operation must fail");
         assert!(err.to_string().contains("blocked"));
+    }
+
+    #[test]
+    fn test_remove_ad_group_extension_success_and_validation() {
+        let config = Config::default();
+        let res = remove_ad_group_extension(
+            &config,
+            "123-456-7890",
+            "199897746883",
+            "423613700764",
+            "sitelink",
+        );
+        let preview = res.expect("ok");
+
+        assert_eq!(preview["operation"], "remove_ad_group_extension");
+        assert_eq!(preview["entity_type"], "ad_group_asset");
+        assert_eq!(preview["requires_double_confirm"], true);
+        assert_eq!(preview["changes"]["level"], "AD_GROUP");
+        assert_eq!(preview["changes"]["field_type"], "SITELINK");
+
+        let plan_id = preview["plan_id"].as_str().expect("plan_id present");
+        let plan = crate::safety::preview::get_plan(plan_id).expect("plan stored");
+        assert_eq!(plan.mutate_operations.len(), 1);
+        assert_eq!(
+            plan.mutate_operations[0]["adGroupAssetOperation"]["remove"],
+            "customers/1234567890/adGroupAssets/199897746883~423613700764~SITELINK"
+        );
+        crate::safety::preview::remove_plan(plan_id);
+
+        assert!(remove_ad_group_extension(&config, "1234567890", "", "999", "SITELINK").is_err());
+        assert!(
+            remove_ad_group_extension(&config, "1234567890", "abc", "999", "SITELINK").is_err()
+        );
+        assert!(
+            remove_ad_group_extension(&config, "1234567890", "111", "abc", "SITELINK").is_err()
+        );
+        assert!(remove_ad_group_extension(&config, "1234567890", "111", "999", "   ").is_err());
+
+        let mut blocked = Config::default();
+        blocked.safety.blocked_operations = vec!["remove_ad_group_extension".to_string()];
+        let err = remove_ad_group_extension(&blocked, "1234567890", "111", "999", "SITELINK")
+            .expect_err("blocked operation must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("blocked"));
+    }
+
+    #[test]
+    fn test_remove_ad_group_extensions_batch_success_and_validation() {
+        let config = Config::default();
+        let links = vec![
+            AdGroupExtensionRemoveInput {
+                ad_group_id: "199897746883".to_string(),
+                asset_id: "423613700764".to_string(),
+                field_type: "sitelink".to_string(),
+            },
+            AdGroupExtensionRemoveInput {
+                ad_group_id: "199897746883".to_string(),
+                asset_id: "423613700765".to_string(),
+                field_type: "SITELINK".to_string(),
+            },
+        ];
+
+        let preview = remove_ad_group_extensions(&config, "123-456-7890", &links)
+            .expect("batch removal succeeds");
+        assert_eq!(preview["operation"], "remove_ad_group_extensions");
+        assert_eq!(preview["requires_double_confirm"], true);
+        assert_eq!(preview["changes"]["count"], 2);
+
+        let plan_id = preview["plan_id"].as_str().expect("plan_id");
+        let plan = crate::safety::preview::get_plan(plan_id).expect("plan stored");
+        assert_eq!(plan.mutate_operations.len(), 2);
+        assert_eq!(
+            plan.mutate_operations[1]["adGroupAssetOperation"]["remove"],
+            "customers/1234567890/adGroupAssets/199897746883~423613700765~SITELINK"
+        );
+        crate::safety::preview::remove_plan(plan_id);
+
+        // Duplicate rejected
+        let dup = vec![links[0].clone(), links[0].clone()];
+        let err = remove_ad_group_extensions(&config, "1234567890", &dup)
+            .expect_err("duplicate must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("Duplicate"));
+
+        // Empty rejected
+        assert!(remove_ad_group_extensions(&config, "1234567890", &[]).is_err());
+
+        // Blocked
+        let mut blocked = Config::default();
+        blocked.safety.blocked_operations = vec!["remove_ad_group_extensions".to_string()];
+        let err = remove_ad_group_extensions(&blocked, "1234567890", &links)
+            .expect_err("blocked batch removal must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("blocked"));
     }
 }
