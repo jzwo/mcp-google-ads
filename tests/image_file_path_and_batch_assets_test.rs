@@ -56,12 +56,14 @@ fn image_and_batch_asset_params_deserialize_and_reject_unknown_fields() {
     .expect("upload_image_assets deserializes");
     assert_eq!(batch_img.images.len(), 2);
 
-    assert!(serde_json::from_value::<UploadImageAssetsToolParams>(json!({
-        "images": [
-            { "asset_name": "01", "file_path": "/tmp/01.jpg", "extra": 1 }
-        ]
-    }))
-    .is_err());
+    assert!(
+        serde_json::from_value::<UploadImageAssetsToolParams>(json!({
+            "images": [
+                { "asset_name": "01", "file_path": "/tmp/01.jpg", "extra": 1 }
+            ]
+        }))
+        .is_err()
+    );
 
     let batch_camp = serde_json::from_value::<LinkAssetsToCampaignToolParams>(json!({
         "links": [
@@ -71,12 +73,14 @@ fn image_and_batch_asset_params_deserialize_and_reject_unknown_fields() {
     .expect("link_assets_to_campaign deserializes");
     assert_eq!(batch_camp.links.len(), 1);
 
-    assert!(serde_json::from_value::<LinkAssetsToCampaignToolParams>(json!({
-        "links": [
-            { "campaign_id": "111", "asset_id": "222", "field_type": "AD_IMAGE", "bad": true }
-        ]
-    }))
-    .is_err());
+    assert!(
+        serde_json::from_value::<LinkAssetsToCampaignToolParams>(json!({
+            "links": [
+                { "campaign_id": "111", "asset_id": "222", "field_type": "AD_IMAGE", "bad": true }
+            ]
+        }))
+        .is_err()
+    );
 
     let batch_ag = serde_json::from_value::<LinkAssetsToAdGroupToolParams>(json!({
         "links": [
@@ -86,12 +90,14 @@ fn image_and_batch_asset_params_deserialize_and_reject_unknown_fields() {
     .expect("link_assets_to_ad_group deserializes");
     assert_eq!(batch_ag.links.len(), 1);
 
-    assert!(serde_json::from_value::<LinkAssetsToAdGroupToolParams>(json!({
-        "links": [
-            { "ad_group_id": "333", "asset_id": "222", "field_type": "AD_IMAGE", "bad": true }
-        ]
-    }))
-    .is_err());
+    assert!(
+        serde_json::from_value::<LinkAssetsToAdGroupToolParams>(json!({
+            "links": [
+                { "ad_group_id": "333", "asset_id": "222", "field_type": "AD_IMAGE", "bad": true }
+            ]
+        }))
+        .is_err()
+    );
 }
 
 #[tokio::test]

@@ -88,9 +88,9 @@ fn detect_image_mime_type(bytes: &[u8]) -> Option<&'static str> {
 fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut chunks = input.chunks_exact(3);
+    let (chunks, remainder) = input.as_chunks::<3>();
 
-    for chunk in &mut chunks {
+    for chunk in chunks {
         let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
         out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
         out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
@@ -98,7 +98,7 @@ fn encode_base64(input: &[u8]) -> String {
         out.push(TABLE[(n & 0x3F) as usize] as char);
     }
 
-    match chunks.remainder() {
+    match remainder {
         [a] => {
             let n = u32::from(*a) << 16;
             out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
@@ -262,7 +262,13 @@ pub fn upload_image_asset(
     asset_name: &str,
     image_data_base64: &str,
 ) -> Result<serde_json::Value> {
-    upload_image_asset_from_input(config, customer_id, asset_name, Some(image_data_base64), None)
+    upload_image_asset_from_input(
+        config,
+        customer_id,
+        asset_name,
+        Some(image_data_base64),
+        None,
+    )
 }
 
 /// Upload an image asset from either a local `file_path` (preferred for full
@@ -360,13 +366,14 @@ pub fn upload_image_assets(
             )));
         }
 
-        let resolved = resolve_image_input(
-            item.image_data_base64.as_deref(),
-            item.file_path.as_deref(),
-        )
-        .map_err(|e| {
-            McpGoogleAdsError::Validation(format!("Image at index {} ('{}'): {}", idx, name, e))
-        })?;
+        let resolved =
+            resolve_image_input(item.image_data_base64.as_deref(), item.file_path.as_deref())
+                .map_err(|e| {
+                    McpGoogleAdsError::Validation(format!(
+                        "Image at index {} ('{}'): {}",
+                        idx, name, e
+                    ))
+                })?;
 
         let approx_raw = resolved
             .raw_size_bytes
