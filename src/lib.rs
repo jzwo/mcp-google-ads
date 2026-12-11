@@ -644,8 +644,24 @@ pub struct UploadImageAssetToolParams {
     pub customer_id: Option<String>,
     /// Name for the asset.
     pub asset_name: String,
-    /// Base64-encoded image data.
-    pub image_data_base64: String,
+    /// Base64-encoded image data. Mutually exclusive with `file_path`.
+    pub image_data_base64: Option<String>,
+    /// Local path to a JPEG, PNG, or GIF image file (max 5120 KB / 5 MB).
+    /// Preferred over `image_data_base64` to preserve full quality without
+    /// passing base64 through context. Mutually exclusive with `image_data_base64`.
+    pub file_path: Option<String>,
+}
+
+/// Parameters for uploading a batch of image assets in one atomic mutate plan.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UploadImageAssetsToolParams {
+    /// Customer ID (e.g. 123-456-7890). Defaults to configured customer_id.
+    pub customer_id: Option<String>,
+    /// Image assets to upload (1 to 20 items, max 16 MiB combined raw size per
+    /// batch). Each item specifies `asset_name` plus either `file_path` or
+    /// `image_data_base64`.
+    pub images: Vec<tools::assets::ImageAssetInput>,
 }
 
 /// Parameters for uploading a text asset.
@@ -705,6 +721,26 @@ pub struct LinkAssetToAdGroupToolParams {
     /// Field type: AD_IMAGE, SITELINK, CALLOUT, STRUCTURED_SNIPPET, CALL, PRICE,
     /// PROMOTION, MOBILE_APP, HOTEL_CALLOUT.
     pub field_type: String,
+}
+
+/// Parameters for batch-linking existing assets to campaigns in one atomic plan.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkAssetsToCampaignToolParams {
+    /// Customer ID (e.g. 123-456-7890). Defaults to configured customer_id.
+    pub customer_id: Option<String>,
+    /// Campaign asset links to create (1 to 200 items).
+    pub links: Vec<tools::assets::CampaignAssetLinkInput>,
+}
+
+/// Parameters for batch-linking existing assets to Search ad groups in one atomic plan.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkAssetsToAdGroupToolParams {
+    /// Customer ID (e.g. 123-456-7890). Defaults to configured customer_id.
+    pub customer_id: Option<String>,
+    /// Ad group asset links to create (1 to 200 items).
+    pub links: Vec<tools::assets::AdGroupAssetLinkInput>,
 }
 
 /// Parameters for adding signals to a Performance Max asset group.
@@ -1993,7 +2029,9 @@ impl GoogleAdsMcp {
 
     // ── Phase 5: Assets ─────────────────────────────────────────────────
 
-    #[tool(description = "Upload an image asset (base64-encoded). Returns a preview.")]
+    #[tool(
+        description = "Upload an image asset from a local file_path (JPEG/PNG/GIF, max 5120 KB, preferred) or image_data_base64. Exactly one of file_path or image_data_base64 must be provided. Returns a preview — call confirm_and_apply to execute."
+    )]
     async fn upload_image_asset(
         &self,
         Parameters(params): Parameters<UploadImageAssetToolParams>,
@@ -2004,12 +2042,32 @@ impl GoogleAdsMcp {
         let cid = self.resolve_customer_id(params.customer_id.as_deref());
         let config = self.config.clone();
 
-        match tools::assets::upload_image_asset(
+        match tools::assets::upload_image_asset_from_input(
             &config,
             &cid,
             &params.asset_name,
-            &params.image_data_base64,
+            params.image_data_base64.as_deref(),
+            params.file_path.as_deref(),
         ) {
+            Ok(preview) => preview.to_string(),
+            Err(e) => e.to_json().to_string(),
+        }
+    }
+
+    #[tool(
+        description = "Upload a batch of 1 to 20 image assets (max 16 MiB combined raw size) from local file_path (preferred) or image_data_base64 in one atomic mutate plan. On confirm_and_apply, responses[i].assetResult.resourceName maps 1:1 to images[i] in input order. Returns a preview."
+    )]
+    async fn upload_image_assets(
+        &self,
+        Parameters(params): Parameters<UploadImageAssetsToolParams>,
+    ) -> String {
+        if let Some(err) = self.check_write_allowed() {
+            return err;
+        }
+        let cid = self.resolve_customer_id(params.customer_id.as_deref());
+        let config = self.config.clone();
+
+        match tools::assets::upload_image_assets(&config, &cid, &params.images) {
             Ok(preview) => preview.to_string(),
             Err(e) => e.to_json().to_string(),
         }
@@ -2108,6 +2166,44 @@ impl GoogleAdsMcp {
             &params.asset_id,
             &params.field_type,
         ) {
+            Ok(preview) => preview.to_string(),
+            Err(e) => e.to_json().to_string(),
+        }
+    }
+
+    #[tool(
+        description = "Batch-link 1 to 200 existing assets to campaigns (e.g. AD_IMAGE, SITELINK, CALLOUT, BUSINESS_LOGO) in one atomic campaignAssetOperation plan. Returns a preview — call confirm_and_apply to execute."
+    )]
+    async fn link_assets_to_campaign(
+        &self,
+        Parameters(params): Parameters<LinkAssetsToCampaignToolParams>,
+    ) -> String {
+        if let Some(err) = self.check_write_allowed() {
+            return err;
+        }
+        let cid = self.resolve_customer_id(params.customer_id.as_deref());
+        let config = self.config.clone();
+
+        match tools::assets::link_assets_to_campaign(&config, &cid, &params.links) {
+            Ok(preview) => preview.to_string(),
+            Err(e) => e.to_json().to_string(),
+        }
+    }
+
+    #[tool(
+        description = "Batch-link 1 to 200 existing assets to Search ad groups (e.g. AD_IMAGE, SITELINK, CALLOUT, STRUCTURED_SNIPPET) in one atomic adGroupAssetOperation plan. Returns a preview — call confirm_and_apply to execute."
+    )]
+    async fn link_assets_to_ad_group(
+        &self,
+        Parameters(params): Parameters<LinkAssetsToAdGroupToolParams>,
+    ) -> String {
+        if let Some(err) = self.check_write_allowed() {
+            return err;
+        }
+        let cid = self.resolve_customer_id(params.customer_id.as_deref());
+        let config = self.config.clone();
+
+        match tools::assets::link_assets_to_ad_group(&config, &cid, &params.links) {
             Ok(preview) => preview.to_string(),
             Err(e) => e.to_json().to_string(),
         }
