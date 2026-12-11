@@ -62,6 +62,35 @@ pub struct AdGroupAssetLinkInput {
     pub field_type: String,
 }
 
+/// Single account-level asset binding for `link_assets_to_customer`.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CustomerAssetLinkInput {
+    /// Existing asset ID (from `upload_text_asset`, `upload_image_asset`, `draft_sitelinks`, or asset library).
+    pub asset_id: String,
+    /// Customer asset field type (e.g. `SITELINK`, `CALLOUT`, `STRUCTURED_SNIPPET`,
+    /// `BUSINESS_NAME`, `BUSINESS_LOGO`, `AD_IMAGE`).
+    pub field_type: String,
+}
+
+/// Customer-level (account-level) asset field types accepted by `link_assets_to_customer`.
+pub const VALID_CUSTOMER_ASSET_FIELD_TYPES: &[&str] = &[
+    "SITELINK",
+    "CALL",
+    "MOBILE_APP",
+    "CALLOUT",
+    "STRUCTURED_SNIPPET",
+    "PRICE",
+    "PROMOTION",
+    "AD_IMAGE",
+    "LEAD_FORM",
+    "BUSINESS_NAME",
+    "BUSINESS_LOGO",
+    "HOTEL_CALLOUT",
+    "CALL_TO_ACTION_SELECTION",
+    "BUSINESS_MESSAGE",
+];
+
 struct ResolvedImageInput {
     base64_data: String,
     raw_size_bytes: Option<usize>,
@@ -952,6 +981,99 @@ pub fn link_assets_to_ad_group(
     Ok(preview)
 }
 
+/// Link multiple existing assets at the customer (account) level in one atomic
+/// `googleAds:mutate` ChangePlan (up to 200 links per batch).
+///
+/// Emits `customerAssetOperation.create` entries with `asset` and `fieldType`.
+/// Returns a ChangePlan preview that must be confirmed via `confirm_and_apply`.
+pub fn link_assets_to_customer(
+    config: &Config,
+    customer_id: &str,
+    links: &[CustomerAssetLinkInput],
+) -> Result<serde_json::Value> {
+    check_blocked_operation("link_assets_to_customer", &config.safety)?;
+
+    if links.is_empty() {
+        return Err(McpGoogleAdsError::Validation(
+            "links cannot be empty".to_string(),
+        ));
+    }
+
+    if links.len() > MAX_BATCH_ASSET_LINKS {
+        return Err(McpGoogleAdsError::Validation(format!(
+            "Too many customer asset links in a single batch ({}): maximum is {}. Split into smaller batches.",
+            links.len(),
+            MAX_BATCH_ASSET_LINKS
+        )));
+    }
+
+    let cid = crate::client::GoogleAdsClient::normalize_customer_id(customer_id);
+    let mut operations = Vec::with_capacity(links.len());
+    let mut summaries = Vec::with_capacity(links.len());
+    let mut seen: HashSet<(String, String)> = HashSet::with_capacity(links.len());
+
+    for (idx, link) in links.iter().enumerate() {
+        let asset_id = link.asset_id.trim();
+        if asset_id.is_empty() || !asset_id.chars().all(|c| c.is_ascii_digit()) {
+            return Err(McpGoogleAdsError::Validation(format!(
+                "Link at index {} must have a numeric asset_id, got '{}'",
+                idx, asset_id
+            )));
+        }
+
+        let field_type = link.field_type.trim().to_uppercase();
+        if !VALID_CUSTOMER_ASSET_FIELD_TYPES.contains(&field_type.as_str()) {
+            return Err(McpGoogleAdsError::Validation(format!(
+                "Link at index {} has invalid customer asset field type '{}'. Must be one of: {}",
+                idx,
+                field_type,
+                VALID_CUSTOMER_ASSET_FIELD_TYPES.join(", ")
+            )));
+        }
+
+        let key = (asset_id.to_string(), field_type.clone());
+        if !seen.insert(key) {
+            return Err(McpGoogleAdsError::Validation(format!(
+                "Duplicate customer asset link at index {}: asset_id='{}', field_type='{}'",
+                idx, asset_id, field_type
+            )));
+        }
+
+        operations.push(json!({
+            "customerAssetOperation": {
+                "create": {
+                    "asset": format!("customers/{}/assets/{}", cid, asset_id),
+                    "fieldType": field_type
+                }
+            }
+        }));
+        summaries.push(json!({
+            "asset_id": asset_id,
+            "field_type": field_type
+        }));
+    }
+
+    let changes = json!({
+        "level": "CUSTOMER",
+        "count": operations.len(),
+        "links": summaries
+    });
+
+    let plan = ChangePlan::new(
+        "link_assets_to_customer".to_string(),
+        "customer_asset".to_string(),
+        format!("batch_{}", operations.len()),
+        cid,
+        changes,
+        false,
+        operations,
+    );
+
+    let preview = plan.to_preview();
+    store_plan(plan);
+    Ok(preview)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1498,6 +1620,81 @@ mod tests {
         blocked.safety.blocked_operations = vec!["link_assets_to_ad_group".to_string()];
         let err = link_assets_to_ad_group(&blocked, "1234567890", &links)
             .expect_err("blocked batch ad group link must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("blocked"));
+    }
+
+    #[test]
+    fn test_link_assets_to_customer_success_and_validation() {
+        let config = Config::default();
+        let links = vec![
+            CustomerAssetLinkInput {
+                asset_id: "555001".to_string(),
+                field_type: "sitelink".to_string(),
+            },
+            CustomerAssetLinkInput {
+                asset_id: "555002".to_string(),
+                field_type: "BUSINESS_NAME".to_string(),
+            },
+            CustomerAssetLinkInput {
+                asset_id: "555003".to_string(),
+                field_type: "BUSINESS_LOGO".to_string(),
+            },
+        ];
+
+        let preview = link_assets_to_customer(&config, "123-456-7890", &links)
+            .expect("batch customer link succeeds");
+        assert_eq!(preview["operation"], "link_assets_to_customer");
+        assert_eq!(preview["entity_type"], "customer_asset");
+        assert_eq!(preview["changes"]["level"], "CUSTOMER");
+        assert_eq!(preview["changes"]["count"], 3);
+
+        let plan_id = preview["plan_id"].as_str().expect("plan_id");
+        let plan = crate::safety::preview::get_plan(plan_id).expect("plan stored");
+        assert_eq!(plan.mutate_operations.len(), 3);
+        assert_eq!(
+            plan.mutate_operations[0]["customerAssetOperation"]["create"]["asset"],
+            "customers/1234567890/assets/555001"
+        );
+        assert_eq!(
+            plan.mutate_operations[0]["customerAssetOperation"]["create"]["fieldType"],
+            "SITELINK"
+        );
+        assert_eq!(
+            plan.mutate_operations[1]["customerAssetOperation"]["create"]["fieldType"],
+            "BUSINESS_NAME"
+        );
+        crate::safety::preview::remove_plan(plan_id);
+
+        // Duplicate rejected
+        let dup = vec![links[0].clone(), links[0].clone()];
+        let err = link_assets_to_customer(&config, "1234567890", &dup)
+            .expect_err("duplicate customer link must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("Duplicate"));
+
+        // Non-numeric asset_id rejected
+        let bad_id = vec![CustomerAssetLinkInput {
+            asset_id: "not_a_number".to_string(),
+            field_type: "SITELINK".to_string(),
+        }];
+        assert!(link_assets_to_customer(&config, "1234567890", &bad_id).is_err());
+
+        // Unsupported field type rejected
+        let bad_ft = vec![CustomerAssetLinkInput {
+            asset_id: "555001".to_string(),
+            field_type: "HEADLINE".to_string(),
+        }];
+        assert!(link_assets_to_customer(&config, "1234567890", &bad_ft).is_err());
+
+        // Empty rejected
+        assert!(link_assets_to_customer(&config, "1234567890", &[]).is_err());
+
+        // Blocked
+        let mut blocked = Config::default();
+        blocked.safety.blocked_operations = vec!["link_assets_to_customer".to_string()];
+        let err = link_assets_to_customer(&blocked, "1234567890", &links)
+            .expect_err("blocked customer link must fail");
         let msg = err.to_string();
         assert!(msg.contains("blocked"));
     }

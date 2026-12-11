@@ -557,6 +557,138 @@ pub fn set_campaign_geo_target_type(
     Ok(preview)
 }
 
+/// Parameters for updating a shared (or standalone) campaign budget directly.
+pub struct UpdateSharedBudgetParams<'a> {
+    pub config: &'a Config,
+    pub customer_id: &'a str,
+    /// Numeric budget ID or full `customers/{cid}/campaignBudgets/{id}` resource name.
+    pub budget_id: &'a str,
+    /// Optional new daily budget amount in account currency units (> 0, capped by `max_daily_budget`).
+    pub daily_budget: Option<f64>,
+    /// Optional new budget name (must not be empty).
+    pub name: Option<&'a str>,
+}
+
+fn normalize_campaign_budget_resource(cid: &str, raw: &str) -> Result<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(crate::error::McpGoogleAdsError::Validation(
+            "budget_id must not be empty".to_string(),
+        ));
+    }
+
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return Ok((
+            trimmed.to_string(),
+            format!("customers/{}/campaignBudgets/{}", cid, trimmed),
+        ));
+    }
+
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.len() == 4
+        && parts[0] == "customers"
+        && parts[2] == "campaignBudgets"
+        && !parts[1].is_empty()
+        && parts[1].chars().all(|c| c.is_ascii_digit())
+        && !parts[3].is_empty()
+        && parts[3].chars().all(|c| c.is_ascii_digit())
+    {
+        if parts[1] != cid {
+            return Err(crate::error::McpGoogleAdsError::Validation(format!(
+                "budget_id '{}' belongs to customer '{}', not '{}'",
+                trimmed, parts[1], cid
+            )));
+        }
+        return Ok((parts[3].to_string(), trimmed.to_string()));
+    }
+
+    Err(crate::error::McpGoogleAdsError::Validation(format!(
+        "Invalid budget_id '{}': pass a numeric budget ID or 'customers/{}/campaignBudgets/<id>'",
+        trimmed, cid
+    )))
+}
+
+/// Update a shared (or standalone) campaign budget's daily amount and/or name.
+///
+/// Emits `campaignBudgetOperation.update` with an exact camelCase `updateMask`.
+/// Enforces `config.safety.max_daily_budget` when `daily_budget` is provided.
+/// Returns a ChangePlan preview that must be confirmed via `confirm_and_apply`.
+pub fn update_shared_budget(params: &UpdateSharedBudgetParams) -> Result<serde_json::Value> {
+    check_blocked_operation("update_shared_budget", &params.config.safety)?;
+
+    let cid = crate::client::GoogleAdsClient::normalize_customer_id(params.customer_id);
+    let (budget_id_clean, budget_resource) =
+        normalize_campaign_budget_resource(&cid, params.budget_id)?;
+
+    let mut budget_update = json!({
+        "resourceName": budget_resource
+    });
+    let mut update_mask_fields: Vec<String> = Vec::new();
+    let mut changes = serde_json::Map::new();
+    changes.insert("budget_id".to_string(), json!(budget_id_clean));
+    changes.insert("resource_name".to_string(), json!(budget_resource));
+
+    if let Some(budget) = params.daily_budget {
+        if !budget.is_finite() || budget <= 0.0 {
+            return Err(crate::error::McpGoogleAdsError::Validation(format!(
+                "daily_budget must be a positive finite number, got {}",
+                budget
+            )));
+        }
+        check_budget_cap(budget, &params.config.safety)?;
+        let micros = dollars_to_micros(budget);
+        budget_update["amountMicros"] = json!(micros.to_string());
+        update_mask_fields.push("amountMicros".to_string());
+        changes.insert("daily_budget".to_string(), json!(budget));
+        changes.insert("amount_micros".to_string(), json!(micros));
+    }
+
+    if let Some(raw_name) = params.name {
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty() {
+            return Err(crate::error::McpGoogleAdsError::Validation(
+                "Shared budget name must not be empty".to_string(),
+            ));
+        }
+        budget_update["name"] = json!(trimmed);
+        update_mask_fields.push("name".to_string());
+        changes.insert("name".to_string(), json!(trimmed));
+    }
+
+    if update_mask_fields.is_empty() {
+        return Err(crate::error::McpGoogleAdsError::Validation(
+            "No changes specified for update_shared_budget; provide daily_budget and/or name"
+                .to_string(),
+        ));
+    }
+
+    changes.insert(
+        "note".to_string(),
+        json!("Updating a shared campaign budget affects every campaign attached to it"),
+    );
+
+    let operation = json!({
+        "campaignBudgetOperation": {
+            "update": budget_update,
+            "updateMask": update_mask_fields.join(",")
+        }
+    });
+
+    let plan = ChangePlan::new(
+        "update_shared_budget".to_string(),
+        "campaign_budget".to_string(),
+        budget_id_clean,
+        cid,
+        serde_json::Value::Object(changes),
+        false,
+        vec![operation],
+    );
+
+    let preview = plan.to_preview();
+    store_plan(plan);
+    Ok(preview)
+}
+
 /// One entry for a campaign's `asset_automation_settings` list.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1731,5 +1863,139 @@ mod tests {
         })
         .expect_err("blocked operation must fail");
         assert!(err.to_string().contains("blocked"));
+    }
+
+    #[test]
+    fn test_update_shared_budget_success_and_resource_normalization() {
+        let mut config = Config::default();
+        config.safety.max_daily_budget = 500.0;
+
+        // Bare numeric budget ID with both amount and name
+        let preview = update_shared_budget(&UpdateSharedBudgetParams {
+            config: &config,
+            customer_id: "123-456-7890",
+            budget_id: "987654321",
+            daily_budget: Some(150.0),
+            name: Some("Shared Search Budget"),
+        })
+        .expect("update_shared_budget succeeds");
+
+        assert_eq!(preview["operation"], "update_shared_budget");
+        assert_eq!(preview["entity_type"], "campaign_budget");
+        assert_eq!(preview["entity_id"], "987654321");
+        assert_eq!(preview["changes"]["daily_budget"], 150.0);
+        assert_eq!(preview["changes"]["name"], "Shared Search Budget");
+
+        let plan_id = preview["plan_id"].as_str().expect("plan_id");
+        let plan = crate::safety::preview::get_plan(plan_id).expect("plan stored");
+        assert_eq!(
+            plan.mutate_operations[0]["campaignBudgetOperation"]["update"]["resourceName"],
+            "customers/1234567890/campaignBudgets/987654321"
+        );
+        assert_eq!(
+            plan.mutate_operations[0]["campaignBudgetOperation"]["update"]["amountMicros"],
+            "150000000"
+        );
+        assert_eq!(
+            plan.mutate_operations[0]["campaignBudgetOperation"]["update"]["name"],
+            "Shared Search Budget"
+        );
+        assert_eq!(
+            plan.mutate_operations[0]["campaignBudgetOperation"]["updateMask"],
+            "amountMicros,name"
+        );
+        crate::safety::preview::remove_plan(plan_id);
+
+        // Full resource name accepted
+        let preview2 = update_shared_budget(&UpdateSharedBudgetParams {
+            config: &config,
+            customer_id: "1234567890",
+            budget_id: "customers/1234567890/campaignBudgets/987654321",
+            daily_budget: Some(200.0),
+            name: None,
+        })
+        .expect("full budget resource name succeeds");
+        let pid2 = preview2["plan_id"].as_str().expect("plan_id");
+        let plan2 = crate::safety::preview::get_plan(pid2).expect("plan stored");
+        assert_eq!(
+            plan2.mutate_operations[0]["campaignBudgetOperation"]["updateMask"],
+            "amountMicros"
+        );
+        crate::safety::preview::remove_plan(pid2);
+    }
+
+    #[test]
+    fn test_update_shared_budget_validation_safety_and_blocked() {
+        let mut config = Config::default();
+        config.safety.max_daily_budget = 500.0;
+
+        // No fields specified
+        let err = update_shared_budget(&UpdateSharedBudgetParams {
+            config: &config,
+            customer_id: "1234567890",
+            budget_id: "987654321",
+            daily_budget: None,
+            name: None,
+        })
+        .expect_err("empty update must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("No changes specified"));
+
+        // Non-positive budget
+        let res = update_shared_budget(&UpdateSharedBudgetParams {
+            config: &config,
+            customer_id: "1234567890",
+            budget_id: "987654321",
+            daily_budget: Some(0.0),
+            name: None,
+        });
+        assert!(res.is_err());
+
+        // Exceeds safety max_daily_budget
+        let err = update_shared_budget(&UpdateSharedBudgetParams {
+            config: &config,
+            customer_id: "1234567890",
+            budget_id: "987654321",
+            daily_budget: Some(600.0),
+            name: None,
+        })
+        .expect_err("exceeding cap must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("exceeds maximum"));
+
+        // Cross-customer resource mismatch
+        let err = update_shared_budget(&UpdateSharedBudgetParams {
+            config: &config,
+            customer_id: "1234567890",
+            budget_id: "customers/9999999999/campaignBudgets/123",
+            daily_budget: Some(100.0),
+            name: None,
+        })
+        .expect_err("mismatched customer must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("belongs to customer"));
+
+        // Empty name
+        let res = update_shared_budget(&UpdateSharedBudgetParams {
+            config: &config,
+            customer_id: "1234567890",
+            budget_id: "987654321",
+            daily_budget: None,
+            name: Some("   "),
+        });
+        assert!(res.is_err());
+
+        // Blocked
+        config.safety.blocked_operations = vec!["update_shared_budget".to_string()];
+        let err = update_shared_budget(&UpdateSharedBudgetParams {
+            config: &config,
+            customer_id: "1234567890",
+            budget_id: "987654321",
+            daily_budget: Some(100.0),
+            name: None,
+        })
+        .expect_err("blocked op must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("blocked"));
     }
 }

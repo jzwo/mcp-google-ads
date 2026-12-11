@@ -743,6 +743,17 @@ pub struct LinkAssetsToAdGroupToolParams {
     pub links: Vec<tools::assets::AdGroupAssetLinkInput>,
 }
 
+/// Parameters for batch-linking existing assets at the customer (account) level.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkAssetsToCustomerToolParams {
+    /// Customer ID (e.g. 123-456-7890). Defaults to configured customer_id.
+    pub customer_id: Option<String>,
+    /// Customer asset links to create (1 to 200 items), e.g. SITELINK, CALLOUT,
+    /// STRUCTURED_SNIPPET, BUSINESS_NAME, BUSINESS_LOGO, AD_IMAGE.
+    pub links: Vec<tools::assets::CustomerAssetLinkInput>,
+}
+
 /// Parameters for adding signals to a Performance Max asset group.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -833,6 +844,44 @@ pub struct RemoveCustomerExtensionToolParams {
     pub asset_id: String,
     /// Extension type: SITELINK, CALLOUT, STRUCTURED_SNIPPET, AD_IMAGE, etc.
     pub field_type: String,
+}
+
+/// Parameters for removing an ad-group-level asset (extension).
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveAdGroupExtensionToolParams {
+    /// Customer ID (e.g. 123-456-7890). Defaults to configured customer_id.
+    pub customer_id: Option<String>,
+    /// The numeric ad group ID holding the extension link.
+    pub ad_group_id: String,
+    /// The numeric asset ID of the ad-group-level extension (from ad_group_asset).
+    pub asset_id: String,
+    /// Extension type: SITELINK, CALLOUT, STRUCTURED_SNIPPET, AD_IMAGE, etc.
+    pub field_type: String,
+}
+
+/// Parameters for batch-removing ad-group-level assets (extensions) in one atomic plan.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveAdGroupExtensionsToolParams {
+    /// Customer ID (e.g. 123-456-7890). Defaults to configured customer_id.
+    pub customer_id: Option<String>,
+    /// Ad group extension links to remove (1 to 200 items).
+    pub links: Vec<tools::extensions_write::AdGroupExtensionRemoveInput>,
+}
+
+/// Parameters for updating a shared (or standalone) campaign budget directly.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateSharedBudgetToolParams {
+    /// Customer ID (e.g. 123-456-7890). Defaults to configured customer_id.
+    pub customer_id: Option<String>,
+    /// Numeric budget ID or full `customers/{cid}/campaignBudgets/{id}` resource name.
+    pub budget_id: String,
+    /// Optional new daily budget in account currency units (> 0, within `max_daily_budget`).
+    pub daily_budget: Option<f64>,
+    /// Optional new name for the shared budget.
+    pub name: Option<String>,
 }
 
 /// Parameters for removing keywords from an ad group.
@@ -1243,6 +1292,33 @@ impl GoogleAdsMcp {
                 language_ids: params.language_ids.unwrap_or_default(),
                 enable_ai_max: params.enable_ai_max,
                 asset_automation_settings: params.asset_automation_settings.unwrap_or_default(),
+            },
+        ) {
+            Ok(preview) => preview.to_string(),
+            Err(e) => e.to_json().to_string(),
+        }
+    }
+
+    #[tool(
+        description = "Update a shared (or standalone) campaign budget's daily amount and/or name directly by budget_id (bare numeric ID or customers/{cid}/campaignBudgets/{id}). Enforces max_daily_budget safety cap. Returns a preview — call confirm_and_apply to execute."
+    )]
+    async fn update_shared_budget(
+        &self,
+        Parameters(params): Parameters<UpdateSharedBudgetToolParams>,
+    ) -> String {
+        if let Some(err) = self.check_write_allowed() {
+            return err;
+        }
+        let cid = self.resolve_customer_id(params.customer_id.as_deref());
+        let config = self.config.clone();
+
+        match tools::campaigns_write::update_shared_budget(
+            &tools::campaigns_write::UpdateSharedBudgetParams {
+                config: &config,
+                customer_id: &cid,
+                budget_id: &params.budget_id,
+                daily_budget: params.daily_budget,
+                name: params.name.as_deref(),
             },
         ) {
             Ok(preview) => preview.to_string(),
@@ -1771,6 +1847,50 @@ impl GoogleAdsMcp {
     }
 
     #[tool(
+        description = "Draft REMOVING an ad-group-level extension link (IRREVERSIBLE, requires confirmed_twice). Specify ad_group_id, asset_id, and field_type (e.g. SITELINK, CALLOUT, STRUCTURED_SNIPPET, AD_IMAGE)."
+    )]
+    async fn remove_ad_group_extension(
+        &self,
+        Parameters(params): Parameters<RemoveAdGroupExtensionToolParams>,
+    ) -> String {
+        if let Some(err) = self.check_write_allowed() {
+            return err;
+        }
+        let cid = self.resolve_customer_id(params.customer_id.as_deref());
+        let config = self.config.clone();
+
+        match tools::extensions_write::remove_ad_group_extension(
+            &config,
+            &cid,
+            &params.ad_group_id,
+            &params.asset_id,
+            &params.field_type,
+        ) {
+            Ok(preview) => preview.to_string(),
+            Err(e) => e.to_json().to_string(),
+        }
+    }
+
+    #[tool(
+        description = "Draft BATCH-REMOVING 1 to 200 ad-group-level extension links in one atomic adGroupAssetOperation plan (IRREVERSIBLE, requires confirmed_twice)."
+    )]
+    async fn remove_ad_group_extensions(
+        &self,
+        Parameters(params): Parameters<RemoveAdGroupExtensionsToolParams>,
+    ) -> String {
+        if let Some(err) = self.check_write_allowed() {
+            return err;
+        }
+        let cid = self.resolve_customer_id(params.customer_id.as_deref());
+        let config = self.config.clone();
+
+        match tools::extensions_write::remove_ad_group_extensions(&config, &cid, &params.links) {
+            Ok(preview) => preview.to_string(),
+            Err(e) => e.to_json().to_string(),
+        }
+    }
+
+    #[tool(
         description = "Draft REMOVING keywords from an ad group by criterion IDs (IRREVERSIBLE)."
     )]
     async fn remove_keywords(
@@ -2204,6 +2324,25 @@ impl GoogleAdsMcp {
         let config = self.config.clone();
 
         match tools::assets::link_assets_to_ad_group(&config, &cid, &params.links) {
+            Ok(preview) => preview.to_string(),
+            Err(e) => e.to_json().to_string(),
+        }
+    }
+
+    #[tool(
+        description = "Batch-link 1 to 200 existing assets at the customer (account) level (e.g. SITELINK, CALLOUT, STRUCTURED_SNIPPET, BUSINESS_NAME, BUSINESS_LOGO, AD_IMAGE) in one atomic customerAssetOperation plan. Returns a preview — call confirm_and_apply to execute."
+    )]
+    async fn link_assets_to_customer(
+        &self,
+        Parameters(params): Parameters<LinkAssetsToCustomerToolParams>,
+    ) -> String {
+        if let Some(err) = self.check_write_allowed() {
+            return err;
+        }
+        let cid = self.resolve_customer_id(params.customer_id.as_deref());
+        let config = self.config.clone();
+
+        match tools::assets::link_assets_to_customer(&config, &cid, &params.links) {
             Ok(preview) => preview.to_string(),
             Err(e) => e.to_json().to_string(),
         }
