@@ -1867,7 +1867,8 @@ mod tests {
 
     #[test]
     fn test_update_shared_budget_success_and_resource_normalization() {
-        let config = Config::default();
+        let mut config = Config::default();
+        config.safety.max_daily_budget = 500.0;
 
         // Bare numeric budget ID with both amount and name
         let preview = update_shared_budget(&UpdateSharedBudgetParams {

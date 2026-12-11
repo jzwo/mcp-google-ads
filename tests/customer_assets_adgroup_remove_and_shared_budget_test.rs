@@ -200,7 +200,10 @@ async fn pr3_operations_apply_cleanly_through_confirm_and_apply() {
     )
     .await
     .expect_err("batch ad group removal must require double confirm");
-    assert!(matches!(blocked_batch, McpGoogleAdsError::DoubleConfirmRequired));
+    assert!(matches!(
+        blocked_batch,
+        McpGoogleAdsError::DoubleConfirmRequired
+    ));
 
     let res3 = confirm_and_apply(
         &config,

@@ -592,9 +592,8 @@ pub fn remove_ad_group_extensions(
             )));
         }
 
-        let field_type = validate_extension_field_type(&link.field_type).map_err(|e| {
-            McpGoogleAdsError::Validation(format!("Link at index {}: {}", idx, e))
-        })?;
+        let field_type = validate_extension_field_type(&link.field_type)
+            .map_err(|e| McpGoogleAdsError::Validation(format!("Link at index {}: {}", idx, e)))?;
 
         let key = (
             ad_group_id.to_string(),
